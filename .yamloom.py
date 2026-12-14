@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 from yamloom import (
     Environment,
     Events,
@@ -16,13 +18,28 @@ from yamloom.actions.github.scm import Checkout
 from yamloom.actions.toolchains.python import SetupUV
 from yamloom.actions.toolchains.rust import SetupRust
 from yamloom.expressions import context
-from yamloom.workflows import MaturinBuildSuite
+from yamloom.workflows import DEFAULT_MATURIN_PLATFORMS, MaturinBuildSuite
 
 build_condition = context.github.ref.startswith('refs/tags/') | (
     context.github.event_name == 'workflow_dispatch'
 )
 
+# The numpy crate supports free-threaded 32-bit Python starting with 3.15.
+wheel_platforms = tuple(
+    replace(
+        platform,
+        targets=tuple(
+            replace(target, skip_python_versions=(*target.skip_python_versions, '3.14t'))
+            if target.target in {'x86', 'armv7'}
+            else target
+            for target in platform.targets
+        ),
+    )
+    for platform in DEFAULT_MATURIN_PLATFORMS
+)
+
 build_jobs = MaturinBuildSuite(
+    platforms=wheel_platforms,
     python_profile='all',
     needs=['build-test-check'],
     condition=build_condition,
