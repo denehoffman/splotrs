@@ -34,8 +34,8 @@ jobs:
           uvx maturin develop --uv --generate-stubs
       - run: uv pip install pytest numpy matplotlib yamloom
       - run: uvx ruff check
-      - run: uvx ty check
-      - run: uv run pytest
+      - run: uvx ty@0.0.61 check --python .venv
+      - run: uv run --no-sync pytest
   linux:
     name: Build Linux Wheels
     permissions:
