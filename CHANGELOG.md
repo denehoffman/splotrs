@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.1](https://github.com/denehoffman/splotrs/compare/splotrs-v0.2.0...splotrs-v0.2.1) (2026-12-14)
+
+
+### Bug Fixes
+
+* **ci:** Skip unsupported free-threaded Python 3.14 wheels on 32-bit targets ([d87b8ef](https://github.com/denehoffman/splotrs/commit/d87b8efd673f780a0d9864203182c3363d36c57a))
+
 ## [0.2.0](https://github.com/denehoffman/splotrs/compare/splotrs-v0.1.5...splotrs-v0.2.0) (2026-12-14)
 
 
