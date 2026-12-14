@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.2.0](https://github.com/denehoffman/splotrs/compare/splotrs-v0.1.5...splotrs-v0.2.0) (2026-12-14)
+
+
+### ⚠ BREAKING CHANGES
+
+* **deps:** upgrade to ganesh 0.32.2 and PyO3 0.30
+
+### Bug Fixes
+
+* **ci:** Check types in the built project environment ([24981b6](https://github.com/denehoffman/splotrs/commit/24981b6e3852e6d86d21967b81031bda0be59945))
+
+
+### Miscellaneous Chores
+
+* **deps:** Upgrade to ganesh 0.32.2 and PyO3 0.30 ([1d63f25](https://github.com/denehoffman/splotrs/commit/1d63f25257e188b109b6ce590a10757fd45ecf25))
+
 ## [0.1.5](https://github.com/denehoffman/splotrs/compare/splotrs-v0.1.4...splotrs-v0.1.5) (2026-08-05)
 
 
