@@ -107,6 +107,17 @@ def test_shape_parameter_is_fitted_before_sweights():
     assert len(calls) > 1
 
 
+def test_missing_joint_uncertainty_preserves_yield_covariance_and_sweights():
+    data = np.array([[-1.0], [0.0], [1.0]])
+    result = splot(data, [normal(0.0, 1.0)], shape_parameters=[ShapeParameter('unused', 0.0)])
+
+    assert np.isnan(result.fit_covariance).all()
+    assert np.isnan(result.yield_errors).all()
+    assert np.isnan(result.shape_errors['unused'])
+    np.testing.assert_allclose(result.covariance, [[3.0]], atol=1e-6)
+    np.testing.assert_allclose(result.sweights, np.ones((3, 1)), atol=1e-8)
+
+
 def test_shape_parameter_defaults_to_infinite_bounds():
     parameter = ShapeParameter('unbounded', 0.0)
     assert parameter.lower == -np.inf

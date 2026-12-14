@@ -124,7 +124,9 @@ pub mod splotrs {
     ///     Shape-parameter uncertainties keyed by parameter name.
     /// fit_covariance : numpy.ndarray
     ///     Full covariance matrix from the joint fit. Yields precede shape
-    ///     parameters along both axes.
+    ///     parameters along both axes. If a full-rank estimate is unavailable,
+    ///     this matrix, yield_errors and shape_errors contain NaN. The sPlot
+    ///     covariance is computed independently.
     /// minimum_nll : float
     ///     Minimum joint negative log-likelihood.
     /// success : bool

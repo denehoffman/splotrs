@@ -105,8 +105,12 @@ dictionary, so multiple components can share the same parameter.
 - `fit_covariance`, the full joint yield-and-shape covariance;
 - convergence status, message, minimum negative log-likelihood, and evaluation counts.
 
-Invalid inputs and callback contracts raise `ValueError`. Numerical PDF, optimizer, and covariance
-failures raise `SPlotError`. Exceptions raised inside a PDF callback are preserved.
+If ganesh cannot estimate a full-rank joint covariance, `fit_covariance`,
+`yield_errors`, and `shape_errors` contain NaN. The sPlot yield covariance and
+sWeights remain available when the yields are identifiable at the fitted shape.
+
+Invalid inputs and callback contracts raise `ValueError`. Numerical PDF, optimizer, and yield
+covariance failures raise `SPlotError`. Exceptions raised inside a PDF callback are preserved.
 
 ## Complete example
 

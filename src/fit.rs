@@ -208,7 +208,9 @@ pub struct SPlotResult {
     /// Full covariance matrix from the joint fit.
     ///
     /// Rows and columns are ordered as all component yields followed by all
-    /// shape parameters.
+    /// shape parameters. If ganesh cannot estimate a full-rank joint covariance,
+    /// this matrix and both sets of parameter errors contain NaN. The sPlot
+    /// yield covariance is computed independently.
     pub fit_covariance: Vec<Vec<f64>>,
 
     /// Minimum joint negative log-likelihood value.
@@ -603,9 +605,8 @@ pub fn splot(
     let (mut initial_yields, event_weights) =
         validate_inputs(data, pdfs, shape_parameters, &config)?;
 
-    // Ganesh's L-BFGS-B expects to take at least one step before its
-    // terminators run. With no shape parameters, the default yield start can
-    // be exactly stationary, particularly for a one-component model.
+    // At a stationary yield start, finite-difference noise can send the first
+    // line search in a direction that cannot improve the likelihood.
     if shape_parameters.is_empty() {
         let displacement = config.tolerance.sqrt().clamp(1e-6, 0.5);
 
@@ -694,15 +695,18 @@ pub fn splot(
 
     let total_dimension = pdfs.len() + shape_parameters.len();
 
+    let joint_covariance = joint.covariance();
     let fit_covariance = (0..total_dimension)
         .map(|row| {
             (0..total_dimension)
-                .map(|column| joint.covariance.get(row, column))
+                .map(|column| joint_covariance.map_or(f64::NAN, |matrix| matrix.get(row, column)))
                 .collect()
         })
         .collect();
 
-    let joint_std = joint.std.to_vec();
+    let joint_std = joint
+        .standard_errors()
+        .map_or_else(|| vec![f64::NAN; total_dimension], Vector::to_vec);
     let yield_errors = joint_std[..pdfs.len()].to_vec();
     let shape_errors = shape_parameters
         .iter()
@@ -831,6 +835,21 @@ mod tests {
     }
 
     #[test]
+    fn unidentifiable_shape_preserves_sweights_without_inventing_fit_errors() {
+        let data = vec![vec![-1.0], vec![0.0], vec![1.0]];
+        let pdf = gaussian(0.0, 1.0);
+        let unused = ShapeParameter::new("unused", 0.0).unwrap();
+        let result = splot(&data, &[&pdf], &[unused], SPlotConfig::default()).unwrap();
+
+        assert!(result.success);
+        assert!(result.fit_covariance.iter().flatten().all(|v| v.is_nan()));
+        assert!(result.yield_errors[0].is_nan());
+        assert!(result.shape_errors["unused"].is_nan());
+        assert!((result.covariance[0][0] - 3.0).abs() < 1e-6);
+        assert!(result.sweights.iter().all(|w| (w[0] - 1.0).abs() < 1e-8));
+    }
+
+    #[test]
     fn two_components_recover_yields_and_sweight_sum_rule() {
         let mut data = Vec::new();
 
@@ -907,6 +926,8 @@ mod tests {
         assert!((result.covariance[0][0] - data.len() as f64).abs() < 1e-6);
 
         assert_eq!(result.fit_covariance.len(), 2);
+        assert!((result.yield_errors[0].powi(2) - result.fit_covariance[0][0]).abs() < 1e-10);
+        assert!((result.shape_errors["mean"].powi(2) - result.fit_covariance[1][1]).abs() < 1e-10);
 
         assert!(
             result
