@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.2](https://github.com/denehoffman/splotrs/compare/splotrs-v0.2.1...splotrs-v0.2.2) (2026-12-15)
+
+
+### Features
+
+* Support analytic gradients and sWeights from existing fits ([69fabb7](https://github.com/denehoffman/splotrs/commit/69fabb783215e1d28f8d924037506f1c896d5e92))
+
 ## [0.2.1](https://github.com/denehoffman/splotrs/compare/splotrs-v0.2.0...splotrs-v0.2.1) (2026-12-14)
 
 
