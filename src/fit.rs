@@ -1,9 +1,10 @@
 use ganesh::algorithms::gradient::{
-    LBFGSB, LBFGSBConfig, LBFGSBFTerminator, LBFGSBGTerminator, LBFGSBInfNormGTerminator,
+    GradientStatus, LBFGSB, LBFGSBConfig, LBFGSBFTerminator, LBFGSBGTerminator,
+    LBFGSBInfNormGTerminator,
 };
-use ganesh::core::{Callbacks, Matrix, MaxSteps, Vector};
+use ganesh::core::{Callbacks, Matrix, MaxSteps, Uncertainty, Vector};
 use ganesh::error::GaneshError;
-use ganesh::traits::{Algorithm, CostFunction, Gradient};
+use ganesh::traits::{Algorithm, CostFunction, Gradient, Objective};
 use std::collections::BTreeMap;
 use thiserror::Error;
 
@@ -12,6 +13,21 @@ use thiserror::Error;
 /// The map is ordered by name for deterministic iteration. PDF implementations
 /// should access values by name, for example `parameters["mean"]`.
 pub type ShapeParameters = BTreeMap<String, f64>;
+
+/// Gradient of the full weighted extended negative log likelihood.
+///
+/// Inputs and outputs follow PDF order for yields, then declaration order for
+/// shapes. Capture the data and any event weights in the callback.
+pub type NllGradient<'a> = dyn Fn(&[f64]) -> Result<Vec<f64>, SPlotError> + Send + Sync + 'a;
+
+/// Optimizer-independent values at an already fitted point.
+#[derive(Clone, Debug)]
+pub struct FitResult {
+    /// Component yields in PDF order, in the same units as the event weights.
+    pub yields: Vec<f64>,
+    /// Named shape values in the order used by the gradient and joint covariance.
+    pub shape_parameters: Vec<(String, f64)>,
+}
 
 /// A normalized component probability density that depends on a shared set of
 /// shape parameters.
@@ -216,7 +232,7 @@ pub struct SPlotResult {
     /// Minimum joint negative log-likelihood value.
     pub minimum_nll: f64,
 
-    /// Whether the optimizer reported successful convergence.
+    /// Whether the optimizer reported convergence or an external fit was evaluated successfully.
     pub success: bool,
 
     /// Human-readable optimizer termination message.
@@ -252,6 +268,7 @@ pub enum SPlotError {
 }
 
 struct JointLikelihood<'a> {
+    gradient: Option<&'a NllGradient<'a>>,
     data: &'a [Vec<f64>],
     pdfs: &'a [&'a dyn ParametricPdf],
     shape_parameter_names: Vec<String>,
@@ -267,7 +284,24 @@ struct EvaluatedModel {
     n_components: usize,
 }
 
-impl JointLikelihood<'_> {
+impl<'a> JointLikelihood<'a> {
+    fn new(
+        data: &'a [Vec<f64>],
+        pdfs: &'a [&'a dyn ParametricPdf],
+        shape_parameters: &[ShapeParameter],
+        event_weights: &'a [f64],
+        gradient: Option<&'a NllGradient<'a>>,
+    ) -> Self {
+        Self {
+            data,
+            pdfs,
+            shape_parameter_names: shape_parameters.iter().map(|p| p.name.clone()).collect(),
+            event_weights,
+            n_components: pdfs.len(),
+            gradient,
+        }
+    }
+
     fn named_shape_parameters(&self, values: &[f64]) -> ShapeParameters {
         self.shape_parameter_names
             .iter()
@@ -365,7 +399,21 @@ impl CostFunction<f64, ganesh::NalgebraProvider, (), SPlotError> for JointLikeli
     }
 }
 
-impl Gradient<f64, ganesh::NalgebraProvider, (), SPlotError> for JointLikelihood<'_> {}
+impl Gradient<f64, ganesh::NalgebraProvider, (), SPlotError> for JointLikelihood<'_> {
+    fn gradient(&self, x: &Vector<f64>, args: &()) -> Result<Vector<f64>, SPlotError> {
+        let Some(gradient) = self.gradient else {
+            return Objective::try_new(|point, args| self.evaluate(point, args)).gradient(x, args);
+        };
+        let values = gradient(&x.to_vec())?;
+        if values.len() != x.len() || values.iter().any(|v| !v.is_finite()) {
+            return Err(SPlotError::InvalidInput(format!(
+                "gradient must return {} finite values, got {values:?}",
+                x.len()
+            )));
+        }
+        Ok(Vector::from_vec(values))
+    }
+}
 
 impl EvaluatedModel {
     fn denominator(&self, event: usize, yields: &[f64]) -> f64 {
@@ -376,7 +424,8 @@ impl EvaluatedModel {
             .sum()
     }
 
-    fn yield_information(&self, yields: &[f64]) -> Result<Matrix<f64>, SPlotError> {
+    fn yield_information(&self, yields: &[f64]) -> Result<(Matrix<f64>, f64), SPlotError> {
+        let mut nll = yields.iter().sum::<f64>();
         let mut information = Matrix::zeros(self.n_components, self.n_components);
 
         for event in 0..self.n_events {
@@ -391,6 +440,7 @@ impl EvaluatedModel {
             let offset = event * self.n_components;
             let denominator_squared = denominator * denominator;
             let event_weight = self.event_weights[event];
+            nll -= event_weight * denominator.ln();
 
             for row in 0..self.n_components {
                 for column in 0..self.n_components {
@@ -405,7 +455,12 @@ impl EvaluatedModel {
             }
         }
 
-        Ok(information)
+        if !nll.is_finite() {
+            return Err(SPlotError::Optimization(
+                "negative log-likelihood is not finite".into(),
+            ));
+        }
+        Ok((information, nll))
     }
 
     fn calculate_sweights(
@@ -516,7 +571,7 @@ fn validate_inputs(
         }
     }
 
-    let mut initial_yields = config.initial_yields.clone().unwrap_or_else(|| {
+    let initial_yields = config.initial_yields.clone().unwrap_or_else(|| {
         let total_weight = event_weights.iter().sum::<f64>();
         vec![total_weight / pdfs.len() as f64; pdfs.len()]
     });
@@ -532,13 +587,6 @@ fn validate_inputs(
              and have positive sum"
                 .into(),
         ));
-    }
-
-    // The lower optimizer bound is positive because the extended likelihood
-    // is undefined when all yields vanish. Convert user-supplied zeros into
-    // an effective floating-point zero.
-    for yield_ in &mut initial_yields {
-        *yield_ = yield_.max(f64::EPSILON);
     }
 
     Ok((initial_yields, event_weights))
@@ -602,18 +650,38 @@ pub fn splot(
     shape_parameters: &[ShapeParameter],
     config: SPlotConfig,
 ) -> Result<SPlotResult, SPlotError> {
+    splot_with_gradient(data, pdfs, shape_parameters, config, None)
+}
+
+/// Run [`splot`] with an optional analytic [`NllGradient`].
+///
+/// Omitting the callback retains ganesh's central finite differences.
+///
+/// # Errors
+///
+/// As for [`splot`], plus callback errors, missing entries and nonfinite derivatives.
+pub fn splot_with_gradient(
+    data: &[Vec<f64>],
+    pdfs: &[&dyn ParametricPdf],
+    shape_parameters: &[ShapeParameter],
+    config: SPlotConfig,
+    gradient: Option<&NllGradient<'_>>,
+) -> Result<SPlotResult, SPlotError> {
     let (mut initial_yields, event_weights) =
         validate_inputs(data, pdfs, shape_parameters, &config)?;
 
     // At a stationary yield start, finite-difference noise can send the first
     // line search in a direction that cannot improve the likelihood.
-    if shape_parameters.is_empty() {
+    if shape_parameters.is_empty() && gradient.is_none() {
         let displacement = config.tolerance.sqrt().clamp(1e-6, 0.5);
 
         for yield_ in &mut initial_yields {
             *yield_ *= 1.0 - displacement;
-            *yield_ = yield_.max(f64::EPSILON);
         }
+    }
+    // Only optimizer starts must obey the positive lower bound.
+    for yield_ in &mut initial_yields {
+        *yield_ = yield_.max(f64::EPSILON);
     }
 
     let mut initial = initial_yields;
@@ -627,16 +695,7 @@ pub fn splot(
             .map(|parameter| (parameter.lower, parameter.upper)),
     );
 
-    let problem = JointLikelihood {
-        data,
-        pdfs,
-        shape_parameter_names: shape_parameters
-            .iter()
-            .map(|parameter| parameter.name.clone())
-            .collect(),
-        event_weights: &event_weights,
-        n_components: pdfs.len(),
-    };
+    let problem = JointLikelihood::new(data, pdfs, shape_parameters, &event_weights, gradient);
 
     // Validate PDFs and the mixture at the initial point before optimization.
     problem.evaluate(&Vector::from_vec(initial.clone()), &())?;
@@ -661,81 +720,133 @@ pub fn splot(
         callbacks,
     )?;
 
-    let fitted_parameters = joint.x.to_vec();
-    let yields = fitted_parameters[..pdfs.len()].to_vec();
-    let fitted_shapes = fitted_parameters[pdfs.len()..].to_vec();
+    finish(
+        &problem,
+        &joint.x.to_vec(),
+        joint.covariance(),
+        config.tolerance,
+        joint.message.success(),
+        joint.message.to_string(),
+        EvaluationCounts {
+            objective: joint.evals.f(),
+            gradient: joint.evals.g(),
+            hessian: joint.evals.h(),
+        },
+    )
+}
 
-    // Evaluate the PDFs once at the joint optimum. These values are used only
-    // for the covariance and sWeight calculations, not for another fit.
-    let evaluated_model = problem.evaluate_model(&fitted_shapes)?;
+/// Compute sWeights at the supplied fit without optimizing or perturbing its values.
+///
+/// The caller is responsible for fit convergence and matching the event sample,
+/// PDF normalization and weight units. The fixed-shape yield covariance is always
+/// computed from the events. With a gradient, the joint covariance is estimated
+/// separately by centrally differencing it at the supplied point. Otherwise the
+/// joint covariance and joint standard errors are unavailable (NaN).
+///
+/// # Errors
+///
+/// Returns an error for malformed inputs, invalid PDFs or gradients, nonpositive
+/// mixtures, or singular yield information.
+pub fn splot_from_fit(
+    data: &[Vec<f64>],
+    pdfs: &[&dyn ParametricPdf],
+    fit: &FitResult,
+    event_weights: Option<Vec<f64>>,
+    gradient: Option<&NllGradient<'_>>,
+) -> Result<SPlotResult, SPlotError> {
+    let shapes = fit
+        .shape_parameters
+        .iter()
+        .map(|(name, value)| ShapeParameter::new(name, *value))
+        .collect::<Result<Vec<_>, _>>()?;
+    let config = SPlotConfig {
+        initial_yields: Some(fit.yields.clone()),
+        event_weights,
+        ..SPlotConfig::default()
+    };
+    let (mut parameters, weights) = validate_inputs(data, pdfs, &shapes, &config)?;
+    parameters.extend(shapes.iter().map(|p| p.initial));
+    let problem = JointLikelihood::new(data, pdfs, &shapes, &weights, gradient);
+    // Apply the same curvature and numerical-rank checks as the native optimizer.
+    let mut status = GradientStatus::default();
+    if gradient.is_some() {
+        status.x = Vector::from_vec(parameters.clone());
+        status.set_hess(problem.hessian(&status.x, &())?);
+    }
+    let covariance = match &status.uncertainty {
+        Uncertainty::Estimated { covariance, .. } => Some(covariance),
+        _ => None,
+    };
+    finish(
+        &problem,
+        &parameters,
+        covariance,
+        config.tolerance,
+        true,
+        "evaluated supplied fit without optimization".into(),
+        EvaluationCounts::default(),
+    )
+}
 
-    let information = evaluated_model.yield_information(&yields)?;
+// Both entry points use the same event-summed information at fixed shapes.
+// The full joint covariance only supplies the reported parameter errors.
+fn finish(
+    problem: &JointLikelihood<'_>,
+    parameters: &[f64],
+    joint_covariance: Option<&Matrix<f64>>,
+    tolerance: f64,
+    success: bool,
+    message: String,
+    evaluations: EvaluationCounts,
+) -> Result<SPlotResult, SPlotError> {
+    let n = problem.n_components;
+    let (yields, shapes) = parameters.split_at(n);
+    let evaluated_model = problem.evaluate_model(shapes)?;
 
+    let (information, minimum_nll) = evaluated_model.yield_information(yields)?;
     let splot_covariance = information.lu_inverse().ok_or_else(|| {
         SPlotError::SingularCovariance(
             "the event-summed yield information matrix is not invertible".into(),
         )
     })?;
-
-    if !covariance_is_valid(&information, &splot_covariance, config.tolerance) {
+    if !covariance_is_valid(&information, &splot_covariance, tolerance) {
         return Err(SPlotError::SingularCovariance(
             "the component PDFs are not independently identifiable".into(),
         ));
     }
 
-    let sweights = evaluated_model.calculate_sweights(&yields, &splot_covariance)?;
-
-    let covariance: Vec<Vec<f64>> = (0..pdfs.len())
-        .map(|row| {
-            (0..pdfs.len())
-                .map(|column| splot_covariance.get(row, column))
-                .collect()
-        })
-        .collect();
-
-    let total_dimension = pdfs.len() + shape_parameters.len();
-
-    let joint_covariance = joint.covariance();
-    let fit_covariance = (0..total_dimension)
-        .map(|row| {
-            (0..total_dimension)
-                .map(|column| joint_covariance.map_or(f64::NAN, |matrix| matrix.get(row, column)))
-                .collect()
-        })
-        .collect();
-
-    let joint_std = joint
-        .standard_errors()
-        .map_or_else(|| vec![f64::NAN; total_dimension], Vector::to_vec);
-    let yield_errors = joint_std[..pdfs.len()].to_vec();
-    let shape_errors = shape_parameters
+    let sweights = evaluated_model.calculate_sweights(yields, &splot_covariance)?;
+    let covariance = matrix_rows(Some(&splot_covariance), n);
+    let fit_covariance = matrix_rows(joint_covariance, parameters.len());
+    let errors: Vec<_> = fit_covariance
         .iter()
-        .map(|parameter| parameter.name.clone())
-        .zip(joint_std[pdfs.len()..].iter().copied())
-        .collect();
-    let fitted_shapes = shape_parameters
-        .iter()
-        .map(|parameter| parameter.name.clone())
-        .zip(fitted_shapes)
+        .enumerate()
+        .map(|(i, row)| row[i].sqrt())
         .collect();
 
     Ok(SPlotResult {
-        yields,
-        yield_errors,
+        yields: yields.to_vec(),
+        yield_errors: errors[..n].to_vec(),
         covariance,
         sweights,
-        shape_parameters: fitted_shapes,
-        shape_errors,
+        shape_parameters: problem.named_shape_parameters(shapes),
+        shape_errors: problem.named_shape_parameters(&errors[n..]),
         fit_covariance,
-        minimum_nll: joint.fx,
-        success: joint.message.success(),
-        message: joint.message.to_string(),
-        evaluations: EvaluationCounts {
-            objective: joint.evals.f(),
-            gradient: joint.evals.g(),
-            hessian: joint.evals.h(),
-        },
+        minimum_nll,
+        success,
+        message,
+        evaluations,
     })
+}
+
+fn matrix_rows(matrix: Option<&Matrix<f64>>, dimension: usize) -> Vec<Vec<f64>> {
+    (0..dimension)
+        .map(|row| {
+            (0..dimension)
+                .map(|col| matrix.map_or(f64::NAN, |m| m.get(row, col)))
+                .collect()
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -772,6 +883,55 @@ mod tests {
             self.batches.fetch_add(1, Ordering::Relaxed);
             Ok(vec![1.0; events.len()])
         }
+    }
+
+    #[test]
+    fn supplied_fit_evaluates_each_pdf_once_and_keeps_zero_yields() {
+        let data = vec![vec![0.0], vec![1.0], vec![2.0]];
+        let flat = BatchOnlyPdf {
+            batches: AtomicUsize::new(0),
+        };
+        let signal = gaussian(1.0, 0.3);
+        let fit = FitResult {
+            yields: vec![3.0, 0.0],
+            shape_parameters: vec![],
+        };
+        let result = splot_from_fit(&data, &[&flat, &signal], &fit, None, None).unwrap();
+        assert_eq!(result.yields, fit.yields);
+        assert_eq!(result.evaluations, EvaluationCounts::default());
+        assert_eq!(flat.batches.load(Ordering::Relaxed), 1);
+        assert!(result.fit_covariance[0][0].is_nan());
+        assert!(result.covariance[0][0].is_finite());
+    }
+
+    #[test]
+    fn analytic_gradient_and_external_fit_share_the_same_information() {
+        let data = vec![vec![-1.0], vec![0.0], vec![1.0]];
+        let pdf = gaussian(0.0, 1.0);
+        let calls = AtomicUsize::new(0);
+        let gradient = |x: &[f64]| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok(vec![1.0 - 3.0 / x[0]])
+        };
+        let config = SPlotConfig {
+            initial_yields: Some(vec![2.0]),
+            event_weights: Some(vec![2.0, -1.0, 2.0]),
+            ..SPlotConfig::default()
+        };
+        let fitted =
+            splot_with_gradient(&data, &[&pdf], &[], config.clone(), Some(&gradient)).unwrap();
+        assert!(calls.load(Ordering::Relaxed) > 0);
+        assert!((fitted.yields[0] - 3.0).abs() < 1e-5);
+        let fit = FitResult {
+            yields: fitted.yields.clone(),
+            shape_parameters: vec![],
+        };
+        let result =
+            splot_from_fit(&data, &[&pdf], &fit, config.event_weights, Some(&gradient)).unwrap();
+        assert_eq!(result.evaluations, EvaluationCounts::default());
+        assert_eq!(result.sweights, fitted.sweights);
+        assert_eq!(result.covariance, fitted.covariance);
+        assert!((result.fit_covariance[0][0] - fitted.fit_covariance[0][0]).abs() < 1e-8);
     }
 
     #[test]

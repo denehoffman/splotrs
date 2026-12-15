@@ -1,30 +1,33 @@
+from collections.abc import Callable
 from typing import Any, cast
 
 import numpy as np
 import pytest
-from splotrs import ShapeParameter, SPlotError, SPlotResult, splot
+from splotrs import FitResult, ShapeParameter, SPlotError, SPlotResult, splot, splot_from_fit
 
 
-def normal(mean: float, sigma: float):
-    calls = []
+def normal(
+    mean: float, sigma: float, calls: list[tuple[int, ...]] | None = None
+) -> Callable[[np.ndarray, dict[str, float]], np.ndarray]:
 
     def pdf(events: np.ndarray, _parameters: dict[str, float]) -> np.ndarray:
-        calls.append(events.shape)
+        if calls is not None:
+            calls.append(events.shape)
         z = (events[:, 0] - mean) / sigma
         return np.exp(-0.5 * z**2) / (sigma * np.sqrt(2.0 * np.pi))
 
-    pdf.calls = calls  # ty:ignore[unresolved-attribute]
     return pdf
 
 
 def test_one_component_result_and_vectorized_callback():
     data = np.array([[-1.0], [0.0], [0.5], [2.0]], dtype=np.float64)
-    pdf = normal(0.0, 1.0)
+    calls: list[tuple[int, ...]] = []
+    pdf = normal(0.0, 1.0, calls)
 
     result = splot(data, [pdf])
 
     assert isinstance(result, SPlotResult)
-    assert pdf.calls == [data.shape]
+    assert calls == [data.shape]
     np.testing.assert_allclose(result.yields, [len(data)], atol=1e-6)
     np.testing.assert_allclose(result.sweights, np.ones((len(data), 1)), atol=1e-8)
     assert result.covariance.shape == (1, 1)
@@ -122,3 +125,98 @@ def test_shape_parameter_defaults_to_infinite_bounds():
     parameter = ShapeParameter('unbounded', 0.0)
     assert parameter.lower == -np.inf
     assert parameter.upper == np.inf
+
+
+def test_analytic_gradient_matches_numerical_fit_and_fixed_evaluation() -> None:
+    data = np.array([[-2.0], [-0.2], [0.5], [1.0], [3.0]])
+    weights = np.array([1.0, -0.5, 1.0, 1.0, 1.0])
+    shapes = [ShapeParameter('mean', -0.3, -2.0, 2.0)]
+    calls: list[np.ndarray] = []
+
+    def pdf(events: np.ndarray, params: dict[str, float]) -> np.ndarray:
+        return np.exp(-0.5 * (events[:, 0] - params['mean']) ** 2) / np.sqrt(2 * np.pi)
+
+    def gradient(x: np.ndarray) -> np.ndarray:
+        calls.append(x.copy())
+        return np.array([1 - weights.sum() / x[0], weights @ (x[1] - data[:, 0])])
+
+    numeric = splot(data, [pdf], shape_parameters=shapes, initial_yields=[2.75], weights=weights)
+    fitted = splot(
+        data,
+        [pdf],
+        shape_parameters=shapes,
+        initial_yields=[2.75],
+        weights=weights,
+        gradient=gradient,
+    )
+    np.testing.assert_array_equal(calls[0], [2.75, -0.3])
+    assert fitted.success and numeric.success
+    np.testing.assert_allclose(fitted.yields, numeric.yields, rtol=1e-7)
+    assert fitted.shape_parameters == pytest.approx(numeric.shape_parameters, abs=1e-7)
+    assert fitted.minimum_nll == pytest.approx(numeric.minimum_nll, abs=1e-10)
+    fixed = splot_from_fit(data, [pdf], fitted, weights=weights, gradient=gradient)
+    assert (
+        fixed.objective_evaluations == fixed.gradient_evaluations == fixed.hessian_evaluations == 0
+    )
+    np.testing.assert_array_equal(fixed.yields, fitted.yields)
+    np.testing.assert_array_equal(fixed.sweights, fitted.sweights)
+    np.testing.assert_array_equal(fixed.covariance, fitted.covariance)
+    np.testing.assert_allclose(fixed.fit_covariance, fitted.fit_covariance, atol=1e-9)
+
+
+def test_external_fit_signed_two_species_and_shape_order() -> None:
+    data = np.array([[0.8, 0.2], [0.2, 0.8], [0.5, 0.5]])
+    weights = np.array([2.0, 2.0, -1.0])
+    point = FitResult([1.5, 1.5], {'z': 4.0, 'a': -2.0})
+    seen: list[np.ndarray] = []
+
+    def gradient(x: np.ndarray) -> np.ndarray:
+        seen.append(x)
+        return np.array([1.0, 2.0, 3.0, 4.0]) * (x - [1.5, 1.5, 4.0, -2.0])
+
+    pdfs = [lambda x, p: x[:, 0], lambda x, p: x[:, 1]]
+    result = splot_from_fit(data, pdfs, point, weights=weights, gradient=gradient)
+    assert np.allclose(seen, [1.5, 1.5, 4.0, -2.0], atol=1e-4)
+    assert result.shape_parameters == point.shape_parameters
+    assert result.objective_evaluations == 0
+    scaled = data / (data @ point.yields)[:, None]
+    covariance = np.linalg.inv(scaled.T @ (weights[:, None] * scaled))
+    np.testing.assert_allclose(result.covariance, covariance)
+    np.testing.assert_allclose(result.fit_covariance, np.diag([1.0, 0.5, 1 / 3, 0.25]))
+    np.testing.assert_allclose(result.sweights, weights[:, None] * scaled @ covariance)
+    np.testing.assert_allclose(result.sweights.sum(axis=0), point.yields)
+    np.testing.assert_allclose(result.sweights.sum(axis=1), weights)
+
+
+def test_external_fit_does_not_move_or_refit_a_supplied_point() -> None:
+    calls: list[tuple[int, ...]] = []
+    pdf = normal(0.0, 1.0, calls)
+    data = np.array([[0.0], [1.0], [2.0]])
+    result = splot_from_fit(data, [pdf], FitResult([2.875]))
+    assert calls == [data.shape]
+    np.testing.assert_array_equal(result.yields, [2.875])
+    assert result.objective_evaluations == 0
+    assert np.isnan(result.fit_covariance).all()
+    assert result.covariance[0, 0] == pytest.approx(2.875**2 / 3.0)
+
+
+@pytest.mark.parametrize(
+    'bad', [np.zeros(2), np.array([np.nan]), np.ones((1, 1)), np.ones(1, dtype='f')]
+)
+def test_invalid_gradients_are_rejected(bad: np.ndarray) -> None:
+    pdfs = [normal(0.0, 1.0)]
+    with pytest.raises(ValueError, match='gradient'):
+        splot([[0.0], [1.0]], pdfs, gradient=lambda x: bad)
+    with pytest.raises(ValueError, match='gradient'):
+        splot_from_fit([[0.0], [1.0]], pdfs, FitResult([2.0]), gradient=lambda x: bad)
+
+
+def test_external_fit_rejects_invalid_inputs() -> None:
+    pdf = normal(0.0, 1.0)
+    for values in ([], [1.0, 1.0], [0.0], [-1.0], [np.nan]):
+        with pytest.raises(ValueError):
+            splot_from_fit([[0.0]], [pdf], FitResult(values))
+    with pytest.raises(ValueError, match='weights'):
+        splot_from_fit([[0.0]], [pdf], FitResult([1.0]), weights=[1.0, -0.2])
+    with pytest.raises(SPlotError, match='singular'):
+        splot_from_fit([[0.0]], [pdf, pdf], FitResult([0.5, 0.5]))

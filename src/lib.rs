@@ -4,6 +4,6 @@ mod fit;
 mod python;
 
 pub use fit::{
-    EvaluationCounts, ParametricPdf, SPlotConfig, SPlotError, SPlotResult, ShapeParameter,
-    ShapeParameters, splot,
+    EvaluationCounts, FitResult, NllGradient, ParametricPdf, SPlotConfig, SPlotError, SPlotResult,
+    ShapeParameter, ShapeParameters, splot, splot_from_fit, splot_with_gradient,
 };

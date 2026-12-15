@@ -12,6 +12,7 @@ joint fit covariance.
 ## Features
 
 - Joint extended maximum-likelihood fits of component yields and shared PDF shape parameters.
+- Optional analytic gradients and direct sWeights from an existing fit.
 - Vectorized Python PDF callbacks with runtime validation of their output type and shape.
 - A native Rust API for allocation-conscious fitting without Python.
 - Per-event sWeights in the same row order as the input data.
@@ -93,10 +94,60 @@ dictionary, so multiple components can share the same parameter.
 - `initial_yields`: optional nonnegative starting yields, one per PDF.
 - `weights`: optional signed event weights with shape `(n_events,)`.
 - `max_steps` and `tolerance`: optimizer controls.
+- `gradient`: optional derivative of the complete weighted extended negative log likelihood.
+
+### Using an analytic gradient
+
+The callback takes and returns a one-dimensional NumPy `float64` array. Yields come first in
+PDF order, followed by shapes in the order of `shape_parameters`. Include the extended yield
+term and use the same data and weights as the fit. Without a callback, ganesh uses numerical
+differences.
+
+For a single unit-width Gaussian with a floating mean, the gradient is
+
+```python
+weights = np.ones(len(data))
+
+
+def gradient(x: NDArray[np.float64]) -> NDArray[np.float64]:
+    count, mean = x
+    return np.array([1 - weights.sum() / count, weights @ (mean - data[:, 0])])
+
+
+gaussian = splot(
+    data,
+    [signal],
+    weights=weights,
+    shape_parameters=[ShapeParameter('mean', 0.0)],
+    gradient=gradient,
+)
+```
+
+### Using an existing fit
+
+Pass fitted yields and named shape values from another optimizer, or pass a successful
+`SPlotResult` directly. Use the same event sample, signed weights, yield units and
+normalized PDFs as in the fit. Check convergence before exporting a fitted point.
+
+```python
+from splotrs import FitResult, splot_from_fit
+
+point = FitResult(gaussian.yields, {'mean': gaussian.shape_parameters['mean']})
+fixed = splot_from_fit(data, [signal], point, weights=weights, gradient=gradient)
+np.testing.assert_array_equal(fixed.sweights, gaussian.sweights)
+```
+
+`splot_from_fit` keeps the supplied values exactly and evaluates each PDF once. All optimizer
+counts are zero. Success records that the calculation completed. The caller should still
+check the yield score and weight sum rules. The optional gradient is used only to estimate
+the joint covariance by central differences, with shapes in dictionary insertion order for
+`FitResult`. It must be valid in a neighborhood of the fit. Without a gradient, the joint
+covariance and associated errors are NaN. The sPlot covariance always comes from the
+event-summed yield information at fixed shapes.
 
 ### Result
 
-`splot` returns an immutable `SPlotResult` containing:
+Both entry points return an immutable `SPlotResult` with the following fields.
 
 - `yields` and `yield_errors`;
 - `sweights` with shape `(n_events, n_components)`;
@@ -147,6 +198,12 @@ let result = splot(&data, &pdfs, &shapes, SPlotConfig::default())?;
 println!("yields: {:?}", result.yields);
 # Ok::<(), splotrs::SPlotError>(())
 ```
+
+For analytic derivatives use `splot_with_gradient` with `Some(&gradient)` as the last
+argument. An `NllGradient` takes `&[f64]` and returns `Result<Vec<f64>, SPlotError>`.
+For an existing solution, use `splot_from_fit(&data, &pdfs, &fit, weights, gradient)`.
+Construct `FitResult` with the component yields and a vector of named shape values in
+gradient order.
 
 ## Statistical assumptions
 

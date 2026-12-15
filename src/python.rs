@@ -4,8 +4,9 @@ use pyo3::pymodule;
 #[pymodule]
 pub mod splotrs {
     use crate::{
-        ParametricPdf, SPlotConfig, SPlotError as RustSPlotError, SPlotResult, ShapeParameter,
-        ShapeParameters, splot as fit_splot,
+        FitResult, NllGradient, ParametricPdf, SPlotConfig, SPlotError as RustSPlotError,
+        SPlotResult, ShapeParameter, ShapeParameters, splot_from_fit as evaluate_fit,
+        splot_with_gradient,
     };
     use numpy::{
         AllowTypeChange, PyArray1, PyArray2, PyArrayLike1, PyArrayLike2, PyArrayMethods,
@@ -17,6 +18,48 @@ pub mod splotrs {
     use std::sync::Mutex;
 
     pyo3::create_exception!(splotrs, SPlotError, PyRuntimeError);
+
+    /// Values from an external fit in PDF order and shape dictionary insertion order.
+    ///
+    /// Use the same weight units for the fitted yields and event weights.
+    #[pyclass(name = "FitResult", frozen, module = "splotrs")]
+    pub struct PyFitResult(FitResult);
+
+    #[pymethods]
+    impl PyFitResult {
+        /// Store fitted values without optimizing or changing them.
+        #[new]
+        #[pyo3(signature = (yields: "numpy.typing.ArrayLike", shape_parameters: "dict[str, float] | None" = None))]
+        fn new(
+            yields: PyArrayLike1<'_, f64, AllowTypeChange>,
+            shape_parameters: Option<&Bound<'_, PyDict>>,
+        ) -> PyResult<Self> {
+            let mut shapes = Vec::new();
+            if let Some(parameters) = shape_parameters {
+                for (name, value) in parameters.iter() {
+                    shapes.push((name.extract()?, value.extract()?));
+                }
+            }
+            Ok(Self(FitResult {
+                yields: yields.as_array().to_vec(),
+                shape_parameters: shapes,
+            }))
+        }
+
+        #[getter]
+        fn yields(&self) -> Vec<f64> {
+            self.0.yields.clone()
+        }
+
+        #[getter]
+        fn shape_parameters<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+            let shapes = PyDict::new(py);
+            for (name, value) in &self.0.shape_parameters {
+                shapes.set_item(name, value)?;
+            }
+            Ok(shapes)
+        }
+    }
 
     /// Shared shape parameter used by the joint yield-and-shape fit.
     ///
@@ -130,7 +173,7 @@ pub mod splotrs {
     /// minimum_nll : float
     ///     Minimum joint negative log-likelihood.
     /// success : bool
-    ///     Whether the optimizer reported successful convergence.
+    ///     Whether the optimizer converged or a supplied fit evaluated successfully.
     /// message : str
     ///     Optimizer termination message.
     /// objective_evaluations : int
@@ -142,6 +185,7 @@ pub mod splotrs {
     #[pyclass(name = "SPlotResult", frozen, module = "splotrs")]
     pub struct PySPlotResult {
         n_components: usize,
+        shape_order: Vec<String>,
         #[pyo3(get)]
         yields: Py<PyArray1<f64>>,
         #[pyo3(get)]
@@ -315,12 +359,17 @@ pub mod splotrs {
         Ok(dictionary)
     }
 
-    fn result_to_python(py: Python<'_>, result: SPlotResult) -> PyResult<PySPlotResult> {
+    fn result_to_python(
+        py: Python<'_>,
+        result: SPlotResult,
+        shape_order: Vec<String>,
+    ) -> PyResult<PySPlotResult> {
         let covariance = matrix_to_numpy(py, &result.covariance)?.unbind();
         let sweights = matrix_to_numpy(py, &result.sweights)?.unbind();
         let fit_covariance = matrix_to_numpy(py, &result.fit_covariance)?.unbind();
         Ok(PySPlotResult {
             n_components: result.yields.len(),
+            shape_order,
             yields: PyArray1::from_vec(py, result.yields).unbind(),
             yield_errors: PyArray1::from_vec(py, result.yield_errors).unbind(),
             covariance,
@@ -383,6 +432,12 @@ pub mod splotrs {
     /// tolerance : float, optional
     ///     Positive finite convergence tolerance used for the objective and
     ///     gradient termination criteria. Defaults to ``1e-8``.
+    /// gradient : callable or None, optional
+    ///     Gradient of the full weighted extended negative log likelihood.
+    ///     Takes a one-dimensional float64 array of yields in PDF order followed
+    ///     by shapes in declaration order. Return a finite float64 array in the
+    ///     same order. Capture the data and weights in the callback. The default
+    ///     uses numerical differences.
     ///
     /// Returns
     /// -------
@@ -419,7 +474,8 @@ pub mod splotrs {
         initial_yields: "list[float] | None" = None,
         weights: "numpy.typing.ArrayLike | None" = None,
         max_steps: "int | None" = Some(1000),
-        tolerance: "float" = 1e-8
+        tolerance: "float" = 1e-8,
+        gradient: "collections.abc.Callable[[numpy.typing.NDArray[numpy.float64]], numpy.typing.NDArray[numpy.float64]] | None" = None
     ) -> "SPlotResult")]
     #[allow(clippy::too_many_arguments)]
     fn splot(
@@ -431,6 +487,91 @@ pub mod splotrs {
         weights: Option<PyArrayLike1<'_, f64, AllowTypeChange>>,
         max_steps: Option<usize>,
         tolerance: f64,
+        gradient: Option<Py<PyAny>>,
+    ) -> PyResult<PySPlotResult> {
+        let config = SPlotConfig {
+            initial_yields,
+            event_weights: weights.map(|w| w.as_array().to_vec()),
+            max_steps,
+            tolerance,
+        };
+        let parameters: Vec<ShapeParameter> = shape_parameters
+            .unwrap_or_default()
+            .iter()
+            .map(|parameter| ShapeParameter::try_from(&*parameter.bind(py).borrow()))
+            .collect::<Result<_, _>>()?;
+        run(
+            py,
+            data,
+            pdfs,
+            Request::Optimize(parameters, config),
+            gradient,
+        )
+    }
+
+    /// Calculate sWeights at a fitted point, with zero optimizer evaluations.
+    ///
+    /// Pass an external FitResult or a successful SPlotResult. Use the original
+    /// data, PDFs and signed weights in the same units as the fitted yields.
+    /// The caller is responsible for convergence. Each PDF is evaluated once.
+    ///
+    /// An optional gradient has the same contract as in splot, with shape values
+    /// in insertion order for FitResult. Central differences of this gradient
+    /// estimate the joint covariance. Without it the joint errors and covariance
+    /// are NaN. In both cases the sPlot covariance uses fixed-shape information.
+    #[pyfunction]
+    #[pyo3(signature = (
+        data: "numpy.typing.ArrayLike",
+        pdfs: "list[collections.abc.Callable[[numpy.typing.NDArray[numpy.float64], dict[str, float]], numpy.typing.NDArray[numpy.float64]]]",
+        fit: "FitResult | SPlotResult",
+        *,
+        weights: "numpy.typing.ArrayLike | None" = None,
+        gradient: "collections.abc.Callable[[numpy.typing.NDArray[numpy.float64]], numpy.typing.NDArray[numpy.float64]] | None" = None
+    ) -> "SPlotResult")]
+    fn splot_from_fit(
+        py: Python<'_>,
+        data: PyArrayLike2<'_, f64, AllowTypeChange>,
+        pdfs: Vec<Py<PyAny>>,
+        fit: &Bound<'_, PyAny>,
+        weights: Option<PyArrayLike1<'_, f64, AllowTypeChange>>,
+        gradient: Option<Py<PyAny>>,
+    ) -> PyResult<PySPlotResult> {
+        let point = if let Ok(point) = fit.cast::<PyFitResult>() {
+            point.borrow().0.clone()
+        } else {
+            let result = fit.cast::<PySPlotResult>()?.borrow();
+            if !result.success {
+                return Err(PyValueError::new_err("supplied fit did not converge"));
+            }
+            FitResult {
+                yields: result.yields.bind(py).readonly().as_array().to_vec(),
+                shape_parameters: result
+                    .shape_order
+                    .iter()
+                    .map(|name| (name.clone(), result.shape_parameters[name]))
+                    .collect(),
+            }
+        };
+        run(
+            py,
+            data,
+            pdfs,
+            Request::Evaluate(point, weights.map(|w| w.as_array().to_vec())),
+            gradient,
+        )
+    }
+
+    enum Request {
+        Optimize(Vec<ShapeParameter>, SPlotConfig),
+        Evaluate(FitResult, Option<Vec<f64>>),
+    }
+
+    fn run(
+        py: Python<'_>,
+        data: PyArrayLike2<'_, f64, AllowTypeChange>,
+        pdfs: Vec<Py<PyAny>>,
+        request: Request,
+        gradient: Option<Py<PyAny>>,
     ) -> PyResult<PySPlotResult> {
         let data_array: &Bound<'_, PyArray2<f64>> = &data;
         let shape = data.shape();
@@ -443,17 +584,9 @@ pub mod splotrs {
             return Err(PyValueError::new_err("at least one PDF is required"));
         }
 
-        let config = SPlotConfig {
-            initial_yields,
-            event_weights: weights.map(|weights| weights.to_vec()).transpose()?,
-            max_steps,
-            tolerance,
-        };
-        let parameters: Vec<ShapeParameter> = shape_parameters
-            .unwrap_or_default()
-            .iter()
-            .map(|parameter| ShapeParameter::try_from(&*parameter.bind(py).borrow()))
-            .collect::<Result<_, _>>()?;
+        if gradient.as_ref().is_some_and(|f| !f.bind(py).is_callable()) {
+            return Err(PyValueError::new_err("gradient must be callable"));
+        }
         let indexed_rows: Vec<Vec<f64>> = data
             .as_array()
             .rows()
@@ -466,10 +599,15 @@ pub mod splotrs {
                 indexed
             })
             .collect();
-        let initial_parameters: ShapeParameters = parameters
-            .iter()
-            .map(|parameter| (parameter.name.clone(), parameter.initial))
-            .collect();
+        let values: Vec<_> = match &request {
+            Request::Optimize(parameters, _) => parameters
+                .iter()
+                .map(|p| (p.name.clone(), p.initial))
+                .collect(),
+            Request::Evaluate(fit, _) => fit.shape_parameters.clone(),
+        };
+        let shape_order = values.iter().map(|(name, _)| name.clone()).collect();
+        let initial_parameters: ShapeParameters = values.into_iter().collect();
         let initial_parameters_python = parameters_to_python(py, &initial_parameters)?;
         let mut initial_values = Vec::with_capacity(pdfs.len());
         for (index, pdf) in pdfs.iter().enumerate() {
@@ -514,8 +652,34 @@ pub mod splotrs {
             .iter()
             .map(|pdf| pdf as &dyn ParametricPdf)
             .collect();
-        let result = fit_splot(&indexed_rows, &references, &parameters, config)?;
-        result_to_python(py, result)
+        let callback = gradient.map(|f| {
+            move |x: &[f64]| {
+                Python::attach(|py| {
+                    let output = f
+                        .bind(py)
+                        .call1((PyArray1::from_slice(py, x),))
+                        .map_err(|e| {
+                            RustSPlotError::Optimization(format!("gradient failed: {e}"))
+                        })?;
+                    let array = output.cast::<PyArray1<f64>>().map_err(|_| {
+                        RustSPlotError::InvalidInput(
+                            "gradient must return a one-dimensional float64 NumPy array".into(),
+                        )
+                    })?;
+                    Ok(array.readonly().as_array().to_vec())
+                })
+            }
+        });
+        let gradient = callback.as_ref().map(|f| f as &NllGradient<'_>);
+        let result = match request {
+            Request::Optimize(parameters, config) => {
+                splot_with_gradient(&indexed_rows, &references, &parameters, config, gradient)?
+            }
+            Request::Evaluate(point, weights) => {
+                evaluate_fit(&indexed_rows, &references, &point, weights, gradient)?
+            }
+        };
+        result_to_python(py, result, shape_order)
     }
 
     #[pymodule_init]
